@@ -38,6 +38,7 @@ type SpeedTestResult =
       phase: 'download' | 'upload'
       downloadMbps: number | null
       uploadMbps: number | null
+      loadedLatencyMs: number | null
       downloadSamples: SignalSample[]
       uploadSamples: SignalSample[]
     }
@@ -45,6 +46,7 @@ type SpeedTestResult =
       state: 'success'
       downloadMbps: number
       uploadMbps: number
+      loadedLatencyMs: number | null
       downloadSamples: SignalSample[]
       uploadSamples: SignalSample[]
     }
@@ -135,6 +137,25 @@ async function measurePingSample(testSignal: AbortSignal): Promise<number | null
   } finally {
     window.clearTimeout(timeout)
     testSignal.removeEventListener('abort', abortFromTest)
+  }
+}
+
+async function sampleLatencyDuringLoad(
+  testSignal: AbortSignal,
+  onSample: (sample: SignalSample) => void,
+): Promise<void> {
+  const startedAt = performance.now()
+
+  while (!testSignal.aborted) {
+    const sampleStartedAt = performance.now()
+    const latency = await measurePingSample(testSignal)
+    if (testSignal.aborted) return
+    if (latency !== null) {
+      onSample({ elapsedMs: performance.now() - startedAt, value: latency })
+    }
+
+    const remainingInterval = PING_SAMPLE_INTERVAL_MS - (performance.now() - sampleStartedAt)
+    if (remainingInterval > 0) await waitForInterval(remainingInterval, testSignal)
   }
 }
 
@@ -502,10 +523,13 @@ function App() {
       responses: 0,
       samples: [],
     })
-    const startedAt = performance.now()
     const samples: SignalSample[] = []
 
     try {
+      await measurePingSample(controller.signal)
+      if (controller.signal.aborted) return
+      const startedAt = performance.now()
+
       for (let index = 0; index < PING_SAMPLE_COUNT; index += 1) {
         if (controller.signal.aborted) return
         const sampleStartedAt = performance.now()
@@ -555,6 +579,21 @@ function App() {
   async function runSpeedTest() {
     const controller = new AbortController()
     speedTestController.current = controller
+    const latencyController = new AbortController()
+    const abortLatencySampling = () => latencyController.abort()
+    controller.signal.addEventListener('abort', abortLatencySampling, { once: true })
+    const loadedLatencySamples: SignalSample[] = []
+    const loadedLatencyTask = sampleLatencyDuringLoad(latencyController.signal, (sample) => {
+      loadedLatencySamples.push(sample)
+      setSpeedTestResult((current) =>
+        current.state === 'running'
+          ? {
+              ...current,
+              loadedLatencyMs: medianOf(loadedLatencySamples.map((point) => point.value)),
+            }
+          : current,
+      )
+    })
     const downloadSamples: SignalSample[] = []
     const uploadSamples: SignalSample[] = []
     setSpeedTestResult({
@@ -562,6 +601,7 @@ function App() {
       phase: 'download',
       downloadMbps: null,
       uploadMbps: null,
+      loadedLatencyMs: null,
       downloadSamples: [],
       uploadSamples: [],
     })
@@ -580,6 +620,9 @@ function App() {
         phase: 'upload',
         downloadMbps,
         uploadMbps: null,
+        loadedLatencyMs: loadedLatencySamples.length
+          ? medianOf(loadedLatencySamples.map((point) => point.value))
+          : null,
         downloadSamples: [...downloadSamples],
         uploadSamples: [],
       })
@@ -592,10 +635,15 @@ function App() {
         )
       })
       if (controller.signal.aborted) return
+      latencyController.abort()
+      await loadedLatencyTask
       setSpeedTestResult({
         state: 'success',
         downloadMbps: Number(downloadMbps.toFixed(1)),
         uploadMbps: Number(uploadMbps.toFixed(1)),
+        loadedLatencyMs: loadedLatencySamples.length
+          ? medianOf(loadedLatencySamples.map((point) => point.value))
+          : null,
         downloadSamples,
         uploadSamples,
       })
@@ -605,6 +653,9 @@ function App() {
         setSpeedTestResult({ state: 'failed' })
       }
     } finally {
+      latencyController.abort()
+      controller.signal.removeEventListener('abort', abortLatencySampling)
+      await loadedLatencyTask
       if (speedTestController.current === controller) speedTestController.current = null
     }
   }
@@ -714,7 +765,7 @@ function App() {
         <div className="mt-5 grid grid-cols-[1fr_auto] items-center rounded-[14px] border border-[#dde3ea] bg-white px-5 py-4" aria-live="polite">
           <div className="flex flex-col">
             <strong className="text-[14px]">Idle latency</strong>
-            <span className="mt-1 text-[12px] text-[#7d8997]">{PING_TEST_DURATION_MS / 1000}-second HTTP probe median · idle connection</span>
+            <span className="mt-1 text-[12px] text-[#7d8997]">{PING_TEST_DURATION_MS / 1000}-second Cloudflare edge HTTP median · idle connection, not ICMP</span>
           </div>
           <div className="flex items-center gap-4">
             {pingTestResult.state === 'success' && (
@@ -794,7 +845,7 @@ function App() {
             </button>
           </div>
           {speedTestResult.state === 'success' && (
-            <div className="mt-5 grid grid-cols-2 gap-4">
+            <div className="mt-5 grid grid-cols-3 gap-4">
               <div className="rounded-xl bg-[#f4f7f9] px-4 py-3 text-[#16875c]">
                 <span className="block text-[10px] font-bold tracking-[0.12em] text-[#7d8997]">DOWNLOAD</span>
                 <strong className="mt-1 block text-[28px] text-[#0d1b2a]">{speedTestResult.downloadMbps}<small className="ml-1 text-[12px] text-[#7d8997]">Mbps</small></strong>
@@ -811,10 +862,19 @@ function App() {
                   durationMs={speedTestResult.uploadSamples[speedTestResult.uploadSamples.length - 1]?.elapsedMs ?? 1}
                 />
               </div>
+              <div className="rounded-xl bg-[#f4f7f9] px-4 py-3">
+                <span className="block text-[10px] font-bold tracking-[0.12em] text-[#7d8997]">LOADED LATENCY</span>
+                <strong className="mt-1 block text-[28px] text-[#0d1b2a]">
+                  {speedTestResult.loadedLatencyMs === null
+                    ? '—'
+                    : `${Math.round(speedTestResult.loadedLatencyMs)} ms`}
+                </strong>
+                <span className="text-[11px] text-[#7d8997]">During download and upload</span>
+              </div>
             </div>
           )}
           {speedTestResult.state === 'running' && (
-            <div className="mt-5 grid grid-cols-[1fr_1fr_2fr] items-end gap-4">
+            <div className="mt-5 grid grid-cols-[1fr_1fr_1fr_2fr] items-end gap-4">
               <div>
                 <span className="block text-[10px] font-bold tracking-[0.12em] text-[#7d8997]">DOWNLOAD</span>
                 <strong className="mt-1 block text-[18px]">
@@ -829,6 +889,14 @@ function App() {
                   {speedTestResult.uploadMbps === null
                     ? '—'
                     : `${speedTestResult.uploadMbps.toFixed(1)} Mbps`}
+                </strong>
+              </div>
+              <div>
+                <span className="block text-[10px] font-bold tracking-[0.12em] text-[#7d8997]">LOADED LATENCY</span>
+                <strong className="mt-1 block text-[18px]">
+                  {speedTestResult.loadedLatencyMs === null
+                    ? '—'
+                    : `${Math.round(speedTestResult.loadedLatencyMs)} ms`}
                 </strong>
               </div>
               <div className="text-[#16875c]">
