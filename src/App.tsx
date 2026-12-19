@@ -18,26 +18,14 @@ type SignalSample = {
   value: number
 }
 
-type PingTestResult =
-  | { state: 'idle' | 'failed' }
-  | {
-      state: 'running'
-      completed: number
-      total: number
-      latestLatency: number | null
-      median: number | null
-      responses: number
-      samples: SignalSample[]
-    }
-  | { state: 'success'; latency: number; responses: number; total: number; samples: SignalSample[] }
-
 type SpeedTestResult =
   | { state: 'idle' | 'failed' }
   | {
       state: 'running'
-      phase: 'download' | 'upload'
+      phase: 'idle' | 'download' | 'upload'
       downloadMbps: number | null
       uploadMbps: number | null
+      idleLatencyMs: number | null
       loadedLatencyMs: number | null
       downloadSamples: SignalSample[]
       uploadSamples: SignalSample[]
@@ -46,6 +34,7 @@ type SpeedTestResult =
       state: 'success'
       downloadMbps: number
       uploadMbps: number
+      idleLatencyMs: number | null
       loadedLatencyMs: number | null
       downloadSamples: SignalSample[]
       uploadSamples: SignalSample[]
@@ -57,9 +46,7 @@ const CONNECTIVITY_CHECK_URL = `${SPEED_TEST_URL}/__down?bytes=0`
 const CHECK_INTERVAL_MS = 3000
 const CHECK_TIMEOUT_MS = 900
 const DISCONNECT_CONFIRMATION_MS = 3000
-const PING_TEST_DURATION_MS = 10000
 const PING_SAMPLE_INTERVAL_MS = 1000
-const PING_SAMPLE_COUNT = Math.ceil(PING_TEST_DURATION_MS / PING_SAMPLE_INTERVAL_MS)
 const SPEED_PHASE_TIMEOUT_MS = 10000
 const DOWNLOAD_TEST_BYTES = 100_000_000
 const UPLOAD_TEST_BYTES = 50_000_000
@@ -117,7 +104,17 @@ function medianOf(samples: number[]) {
     : sorted[midpoint]
 }
 
-async function measurePingSample(testSignal: AbortSignal): Promise<number | null> {
+const LATENCY_ENDPOINTS = [
+  { name: 'Google', url: 'https://www.gstatic.com/generate_204' },
+  { name: 'Microsoft', url: 'https://edge-http.microsoft.com/captiveportal/generate_204' },
+  { name: 'Mozilla', url: 'https://detectportal.firefox.com/success.txt' },
+  { name: 'Cloudflare', url: 'https://cp.cloudflare.com/generate_204' },
+]
+
+async function measureEndpointSample(
+  endpointUrl: string,
+  testSignal: AbortSignal,
+): Promise<number | null> {
   const controller = new AbortController()
   const abortFromTest = () => controller.abort()
   if (testSignal.aborted) controller.abort()
@@ -126,11 +123,14 @@ async function measurePingSample(testSignal: AbortSignal): Promise<number | null
   const startedAt = performance.now()
 
   try {
-    const response = await fetch(`${CONNECTIVITY_CHECK_URL}&t=${Date.now()}`, {
+    // no-cors allows timing simple public connectivity checks without requiring
+    // each provider to expose response headers to this website.
+    await fetch(`${endpointUrl}${endpointUrl.includes('?') ? '&' : '?'}t=${Date.now()}`, {
+      method: 'GET',
+      mode: 'no-cors',
       cache: 'no-store',
       signal: controller.signal,
     })
-    if (!response.ok) return null
     return performance.now() - startedAt
   } catch {
     return null
@@ -138,6 +138,46 @@ async function measurePingSample(testSignal: AbortSignal): Promise<number | null
     window.clearTimeout(timeout)
     testSignal.removeEventListener('abort', abortFromTest)
   }
+}
+
+async function measurePingSample(testSignal: AbortSignal): Promise<number | null> {
+  if (testSignal.aborted) return null
+
+  // Probe providers concurrently and use the quickest successful edge. This
+  // avoids making one distant provider determine the displayed idle latency.
+  const results = await Promise.all(
+    LATENCY_ENDPOINTS.map((endpoint) => measureEndpointSample(endpoint.url, testSignal)),
+  )
+  const successful = results.filter((value): value is number => value !== null)
+  return successful.length ? Math.min(...successful) : null
+}
+
+const IDLE_LATENCY_SAMPLES = 10
+const IDLE_LATENCY_INTERVAL_MS = 250
+
+async function measureIdleLatency(
+  signal: AbortSignal,
+  onSample: (latency: number) => void,
+): Promise<number | null> {
+  const samples: number[] = []
+
+  for (let i = 0; i < IDLE_LATENCY_SAMPLES; i++) {
+    if (signal.aborted) return null
+
+    const latency = await measurePingSample(signal)
+    if (signal.aborted) return null
+
+    if (latency !== null) {
+      samples.push(latency)
+      onSample(medianOf(samples))
+    }
+
+    if (i < IDLE_LATENCY_SAMPLES - 1) {
+      await waitForInterval(IDLE_LATENCY_INTERVAL_MS, signal)
+    }
+  }
+
+  return samples.length > 0 ? medianOf(samples) : null
 }
 
 async function sampleLatencyDuringLoad(
@@ -328,9 +368,7 @@ function App() {
   const [events, setEvents] = useState<ConnectionEvent[]>(readEvents)
   const [now, setNow] = useState(() => Date.now())
   const [monitoringSince] = useState(() => new Date().toISOString())
-  const [pingTestResult, setPingTestResult] = useState<PingTestResult>({ state: 'idle' })
   const [speedTestResult, setSpeedTestResult] = useState<SpeedTestResult>({ state: 'idle' })
-  const pingTestController = useRef<AbortController | null>(null)
   const speedTestController = useRef<AbortController | null>(null)
 
   useEffect(() => {
@@ -511,101 +549,66 @@ function App() {
     setEvents((current) => current.filter((event) => event.reconnectedAt === null))
   }
 
-  async function runPingTest() {
-    const controller = new AbortController()
-    pingTestController.current = controller
-    setPingTestResult({
-      state: 'running',
-      completed: 0,
-      total: PING_SAMPLE_COUNT,
-      latestLatency: null,
-      median: null,
-      responses: 0,
-      samples: [],
-    })
-    const samples: SignalSample[] = []
-
-    try {
-      await measurePingSample(controller.signal)
-      if (controller.signal.aborted) return
-      const startedAt = performance.now()
-
-      for (let index = 0; index < PING_SAMPLE_COUNT; index += 1) {
-        if (controller.signal.aborted) return
-        const sampleStartedAt = performance.now()
-        const sample = await measurePingSample(controller.signal)
-        if (controller.signal.aborted) return
-
-        const elapsedMs = performance.now() - startedAt
-        if (sample !== null) samples.push({ elapsedMs, value: sample })
-        setPingTestResult({
-          state: 'running',
-          completed: index + 1,
-          total: PING_SAMPLE_COUNT,
-          latestLatency: sample,
-          median: samples.length ? medianOf(samples.map((point) => point.value)) : null,
-          responses: samples.length,
-          samples: [...samples],
-        })
-
-        const remainingInterval = PING_SAMPLE_INTERVAL_MS - (performance.now() - sampleStartedAt)
-        if (remainingInterval > 0) {
-          await waitForInterval(remainingInterval, controller.signal)
-        }
-      }
-
-      if (samples.length === 0) {
-        setPingTestResult({ state: 'failed' })
-        return
-      }
-
-      setPingTestResult({
-        state: 'success',
-        latency: Math.round(medianOf(samples.map((point) => point.value))),
-        responses: samples.length,
-        total: PING_SAMPLE_COUNT,
-        samples,
-      })
-    } finally {
-      if (pingTestController.current === controller) pingTestController.current = null
-    }
-  }
-
-  function stopPingTest() {
-    pingTestController.current?.abort()
-    setPingTestResult({ state: 'idle' })
-  }
-
   async function runSpeedTest() {
     const controller = new AbortController()
     speedTestController.current = controller
+
     const latencyController = new AbortController()
     const abortLatencySampling = () => latencyController.abort()
     controller.signal.addEventListener('abort', abortLatencySampling, { once: true })
+
     const loadedLatencySamples: SignalSample[] = []
-    const loadedLatencyTask = sampleLatencyDuringLoad(latencyController.signal, (sample) => {
-      loadedLatencySamples.push(sample)
-      setSpeedTestResult((current) =>
-        current.state === 'running'
-          ? {
-              ...current,
-              loadedLatencyMs: medianOf(loadedLatencySamples.map((point) => point.value)),
-            }
-          : current,
-      )
-    })
     const downloadSamples: SignalSample[] = []
     const uploadSamples: SignalSample[] = []
+    let loadedLatencyTask: Promise<void> = Promise.resolve()
+
     setSpeedTestResult({
       state: 'running',
-      phase: 'download',
+      phase: 'idle',
       downloadMbps: null,
       uploadMbps: null,
+      idleLatencyMs: null,
       loadedLatencyMs: null,
       downloadSamples: [],
       uploadSamples: [],
     })
+
     try {
+      // Measure idle latency before starting download or upload traffic.
+      const idleLatencyMs = await measureIdleLatency(controller.signal, (latency) => {
+        setSpeedTestResult((current) =>
+          current.state === 'running'
+            ? { ...current, idleLatencyMs: latency }
+            : current,
+        )
+      })
+
+      if (controller.signal.aborted) return
+
+      // Start latency sampling while the speed test is running.
+      loadedLatencyTask = sampleLatencyDuringLoad(latencyController.signal, (sample) => {
+        loadedLatencySamples.push(sample)
+        setSpeedTestResult((current) =>
+          current.state === 'running'
+            ? {
+                ...current,
+                loadedLatencyMs: medianOf(loadedLatencySamples.map((point) => point.value)),
+              }
+            : current,
+        )
+      })
+
+      setSpeedTestResult({
+        state: 'running',
+        phase: 'download',
+        downloadMbps: null,
+        uploadMbps: null,
+        idleLatencyMs,
+        loadedLatencyMs: null,
+        downloadSamples: [],
+        uploadSamples: [],
+      })
+
       const downloadMbps = await measureDownloadSpeed(controller.signal, (rate, elapsedMs) => {
         downloadSamples.push({ elapsedMs, value: rate })
         setSpeedTestResult((current) =>
@@ -614,18 +617,22 @@ function App() {
             : current,
         )
       })
+
       if (controller.signal.aborted) return
+
       setSpeedTestResult({
         state: 'running',
         phase: 'upload',
         downloadMbps,
         uploadMbps: null,
+        idleLatencyMs,
         loadedLatencyMs: loadedLatencySamples.length
           ? medianOf(loadedLatencySamples.map((point) => point.value))
           : null,
         downloadSamples: [...downloadSamples],
         uploadSamples: [],
       })
+
       const uploadMbps = await measureUploadSpeed(controller.signal, (rate, elapsedMs) => {
         uploadSamples.push({ elapsedMs, value: rate })
         setSpeedTestResult((current) =>
@@ -634,13 +641,17 @@ function App() {
             : current,
         )
       })
+
       if (controller.signal.aborted) return
+
       latencyController.abort()
       await loadedLatencyTask
+
       setSpeedTestResult({
         state: 'success',
         downloadMbps: Number(downloadMbps.toFixed(1)),
         uploadMbps: Number(uploadMbps.toFixed(1)),
+        idleLatencyMs,
         loadedLatencyMs: loadedLatencySamples.length
           ? medianOf(loadedLatencySamples.map((point) => point.value))
           : null,
@@ -666,10 +677,11 @@ function App() {
   }
 
   return (
-    <main className="min-h-screen bg-[#f4f6f8] font-sans text-[#0d1b2a]">
-      <header className="border-b border-[#dde3ea] bg-white">
-        <a className="mx-auto flex h-[72px] max-w-[1120px] items-center gap-2.5 px-6 text-[18px] font-bold tracking-[-0.02em] no-underline" href="#" aria-label="Linkwatch home">
-          <span className="grid size-8 place-items-center rounded-[10px] bg-[#0d1b2a] text-white" aria-hidden="true">
+    <main className="min-h-screen bg-white font-sans text-black">
+      <header className="border-b border-neutral-200 bg-white">
+        <div className="mx-auto flex h-[72px] max-w-[1240px] items-center px-5 sm:px-8">
+        <a className="flex items-center gap-3 text-[17px] font-bold tracking-[-0.04em] text-black no-underline" href="#" aria-label="Linkwatch home">
+          <span className="grid size-9 place-items-center bg-black text-white" aria-hidden="true">
             <svg className="size-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
               <path d="M8.5 15.5 6.8 17.2a3.1 3.1 0 0 1-4.4-4.4l4-4a3.1 3.1 0 0 1 4.4 0" />
               <path d="m15.5 8.5 1.7-1.7a3.1 3.1 0 0 1 4.4 4.4l-4 4a3.1 3.1 0 0 1-4.4 0" />
@@ -678,248 +690,221 @@ function App() {
           </span>
           <span>linkwatch</span>
         </a>
+        </div>
       </header>
 
-      <section className="mx-auto max-w-[1120px] px-6 pb-8 pt-12">
-        <div className="mb-6">
-          <h1 className="m-0 text-[32px] leading-tight font-bold tracking-[-0.03em]">Network status</h1>
-          <p className="mt-2 mb-0 text-[15px] text-[#617083]">Checking your internet connection every 3 seconds. History stays on this device.</p>
+      <section className="mx-auto max-w-[1240px] px-5 pb-10 pt-9 sm:px-8 sm:pt-12">
+        <div className="mb-7 flex flex-col justify-between gap-5 sm:flex-row sm:items-end">
+          <div>
+            <span className="text-[10px] font-bold tracking-[0.18em] text-neutral-600">YOUR NETWORK, AT A GLANCE</span>
+            <h1 className="mt-2 mb-0 text-[36px] leading-[1.05] font-semibold tracking-[-0.055em] sm:text-[46px]">Connection overview</h1>
+            <p className="mt-3 mb-0 max-w-[560px] text-[14px] leading-6 text-neutral-600">A clear view of your connection health, speed tests, and interruptions.</p>
+          </div>
+          <span className="w-fit border border-neutral-300 bg-white px-3.5 py-2 text-[11px] font-medium text-neutral-700">Checks every 3 seconds</span>
         </div>
 
-        <section className={`grid grid-cols-[56px_minmax(0,1fr)_auto] items-center gap-5 rounded-[18px] border px-6 py-7 ${isOnline ? 'border-[#b8dec9] bg-[#eef8f2]' : 'border-[#efc3c3] bg-[#fff2f2]'}`} aria-live="polite">
-          <div className={`grid size-14 place-items-center rounded-full ${isOnline ? 'bg-[#16875c] text-white' : 'bg-[#c43d3d] text-white'}`} aria-hidden="true">
+        <section className={`relative overflow-hidden border border-black px-6 py-7 shadow-[0_12px_30px_-24px_rgba(0,0,0,0.5)] sm:px-9 sm:py-9 ${isOnline ? 'bg-black text-white' : 'bg-white text-black'}`} aria-live="polite">
+          <div className="flex flex-col gap-7 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex items-start gap-4">
+          <div className={`mt-1 grid size-12 shrink-0 place-items-center ${isOnline ? 'bg-white text-black' : 'bg-black text-white'}`} aria-hidden="true">
             {isOnline ? (
-              <svg className="size-7" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M5 12.5 9.2 17 19 7" /></svg>
+              <svg className="size-7" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="m9.2 17.4-5.5-5.5 1.8-1.8 3.7 3.7 9.3-9.3 1.8 1.8z" /></svg>
             ) : (
               <svg className="size-7" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"><path d="m7 7 10 10M17 7 7 17" /></svg>
             )}
           </div>
           <div>
-            <span className={`text-[11px] font-bold tracking-[0.14em] ${isOnline ? 'text-[#16875c]' : 'text-[#c43d3d]'}`}>{isOnline ? 'ALL CLEAR' : 'CONNECTION LOST'}</span>
-            <h2 className="mt-1 mb-1 text-[24px] leading-tight">{isOnline ? 'You’re connected' : 'You’re offline'}</h2>
-            <p className="m-0 text-[14px] text-[#617083]">{isOnline ? 'We’re keeping an eye on your connection.' : 'We’ll log the moment you’re back.'}</p>
+            <span className={`text-[10px] font-bold tracking-[0.17em] ${isOnline ? 'text-neutral-300' : 'text-neutral-600'}`}>{isOnline ? 'CONNECTION HEALTHY' : 'CONNECTION LOST'}</span>
+            <h2 className="mt-1 mb-1 text-[26px] leading-tight font-semibold tracking-[-0.035em] sm:text-[30px]">{isOnline ? 'You’re connected' : 'You’re offline'}</h2>
+            <p className={`m-0 text-[13px] ${isOnline ? 'text-neutral-300' : 'text-neutral-600'}`}>{isOnline ? 'Your connection is being monitored in this tab.' : 'We’ll record the restoration when service returns.'}</p>
           </div>
-          <div className="text-right">
-            <span className="block text-[10px] font-bold tracking-[0.12em] text-[#7d8997]">{isOnline ? 'MONITORING SINCE' : 'DISCONNECTED FOR'}</span>
-            <strong className="mt-1 block text-[14px]">
+          </div>
+          <div className={`grid grid-cols-2 gap-6 border-t pt-5 sm:min-w-[320px] sm:border-t-0 sm:border-l sm:pl-9 sm:pt-0 ${isOnline ? 'border-white/20' : 'border-neutral-300'}`}>
+            <div>
+            <span className={`block text-[9px] font-bold tracking-[0.15em] ${isOnline ? 'text-neutral-400' : 'text-neutral-500'}`}>{isOnline ? 'MONITORING SINCE' : 'DISCONNECTED FOR'}</span>
+            <strong className="mt-2 block text-[13px] font-medium">
               {isOnline
                 ? formatTime(monitoringSince)
                 : activeEvent
                   ? formatDuration(activeEvent.disconnectedAt, new Date(now).toISOString())
                   : '—'}
             </strong>
+            </div>
+            <div>
+              <span className={`block text-[9px] font-bold tracking-[0.15em] ${isOnline ? 'text-neutral-400' : 'text-neutral-500'}`}>HISTORY</span>
+              <strong className="mt-2 block text-[13px] font-medium">{events.length} {events.length === 1 ? 'interruption' : 'interruptions'}</strong>
+            </div>
+          </div>
           </div>
         </section>
 
-        <div className="mt-10 mb-4 flex items-end justify-between">
+        <div className="mt-6 grid grid-cols-1 items-start gap-5 lg:grid-cols-[1.08fr_0.92fr]">
+        <section className="overflow-hidden border border-neutral-300 bg-white shadow-[0_16px_40px_-34px_rgba(0,0,0,0.35)]">
+        <div className="flex items-center justify-between gap-3 px-5 py-5 sm:px-6">
           <div>
-            <h2 className="m-0 text-[20px] font-bold">Connection history</h2>
-            <p className="mt-1 mb-0 text-[13px] text-[#617083]">Disconnects and restorations are listed separately.</p>
+            <span className="text-[9px] font-bold tracking-[0.16em] text-neutral-500">CONNECTION LOG</span>
+            <h2 className="mt-1 mb-0 text-[19px] font-semibold tracking-[-0.03em]">Connection history</h2>
+            <p className="mt-1 mb-0 text-[12px] text-neutral-600">Only confirmed interruptions appear here.</p>
           </div>
-          <div className="flex items-center gap-3">
-            <span className="text-[12px] text-[#7d8997]">{historyEntries.length} {historyEntries.length === 1 ? 'event' : 'events'}</span>
+          <div className="flex shrink-0 items-center gap-2">
+            <span className="bg-neutral-100 px-2.5 py-1.5 text-[10px] font-semibold text-neutral-700">{historyEntries.length} {historyEntries.length === 1 ? 'event' : 'events'}</span>
             {events.length > 0 && (
-              <button type="button" className="rounded-lg border border-[#d6dde5] bg-white px-3 py-2 text-[12px] font-semibold text-[#405064] hover:bg-[#f8fafb]" onClick={clearHistory}>Clear history</button>
+              <button type="button" className="border border-neutral-400 bg-white px-2.5 py-1.5 text-[10px] font-semibold text-neutral-800 transition-colors hover:bg-neutral-100" onClick={clearHistory}>Clear</button>
             )}
           </div>
         </div>
 
         {events.length === 0 ? (
-          <div className="flex min-h-40 flex-col items-center justify-center rounded-[14px] border border-[#dde3ea] bg-white text-center">
-            <span className="mb-3 grid size-11 place-items-center rounded-full bg-[#edf2f6] text-[#7d8997]" aria-hidden="true">
-              <svg className="size-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M4 12h4l2.2-6 3.6 12 2.2-6H20" /></svg>
+          <div className="mx-5 mb-5 flex min-h-[220px] flex-col items-center justify-center border border-dashed border-neutral-400 bg-neutral-50 px-5 text-center sm:mx-6 sm:mb-6">
+            <span className="grid size-11 place-items-center bg-neutral-200 text-black" aria-hidden="true">
+              <svg className="size-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round"><path d="M4 12h4l2.2-6 3.6 12 2.2-6H20" /></svg>
             </span>
-            <strong className="text-[14px]">No interruptions recorded</strong>
-            <p className="mt-1 mb-0 text-[13px] text-[#7d8997]">Disconnects will show up here with their start and return times.</p>
+            <strong className="mt-3 text-[13px] font-semibold text-black">All quiet so far</strong>
+            <p className="mt-1 mb-0 max-w-[230px] text-[11px] leading-5 text-neutral-600">If your connection drops for more than 3 seconds, the event will show here.</p>
           </div>
         ) : (
-          <div className="overflow-hidden rounded-[14px] border border-[#dde3ea] bg-white">
+          <div className="max-h-[390px] overflow-auto border-t border-neutral-200">
             <table className="w-full border-collapse text-left">
-              <thead className="border-b border-[#e7ecf1] text-[10px] font-bold tracking-[0.12em] text-[#7d8997]">
+              <thead className="sticky top-0 bg-neutral-100 text-[9px] font-bold tracking-[0.12em] text-neutral-600">
                 <tr>
-                  <th className="px-5 py-3" scope="col">EVENT</th>
-                  <th className="px-5 py-3" scope="col">TIME</th>
-                  <th className="px-5 py-3" scope="col">DURATION</th>
+                  <th className="px-4 py-3 sm:px-6" scope="col">EVENT</th>
+                  <th className="px-4 py-3" scope="col">TIME</th>
+                  <th className="px-4 py-3 text-right sm:px-6" scope="col">DURATION</th>
                 </tr>
               </thead>
               <tbody>
                 {historyEntries.map((entry) => (
-                  <tr className="border-b border-[#edf1f4] text-[13px] last:border-0" key={entry.id}>
-                    <td className="px-5 py-4">
-                      <span className="flex items-center gap-2.5">
-                        <span className={`grid size-6 place-items-center rounded-full text-[11px] font-bold ${entry.kind === 'restored' ? 'bg-[#dff3e7] text-[#16875c]' : 'bg-[#ffe5e5] text-[#c43d3d]'}`} aria-hidden="true">
+                  <tr className="border-t border-neutral-200 text-[11px] sm:text-[12px]" key={entry.id}>
+                    <td className="px-4 py-3.5 sm:px-6">
+                      <span className="flex items-center gap-2">
+                        <span className={`grid size-5 shrink-0 place-items-center text-[9px] font-bold ${entry.kind === 'restored' ? 'bg-neutral-200 text-black' : 'bg-black text-white'}`} aria-hidden="true">
                           {entry.kind === 'restored' ? '✓' : '!'}
                         </span>
-                        <span>{entry.kind === 'restored' ? 'Connection restored' : 'Connection lost'}</span>
+                        <span className="whitespace-nowrap font-medium text-black">{entry.kind === 'restored' ? 'Restored' : 'Connection lost'}</span>
                       </span>
                     </td>
-                    <td className="px-5 py-4 text-[#617083]"><time dateTime={entry.timestamp}>{formatTime(entry.timestamp)}</time></td>
-                    <td className="px-5 py-4 text-[#617083]">{entry.duration ?? '—'}</td>
+                    <td className="whitespace-nowrap px-4 py-3.5 text-neutral-600"><time dateTime={entry.timestamp}>{formatTime(entry.timestamp)}</time></td>
+                    <td className="whitespace-nowrap px-4 py-3.5 text-right font-medium text-neutral-800 sm:px-6">{entry.duration ?? '—'}</td>
                   </tr>
                 ))}
               </tbody>
             </table>
           </div>
         )}
+        </section>
 
-        <div className="mt-5 grid grid-cols-[1fr_auto] items-center rounded-[14px] border border-[#dde3ea] bg-white px-5 py-4" aria-live="polite">
-          <div className="flex flex-col">
-            <strong className="text-[14px]">Idle latency</strong>
-            <span className="mt-1 text-[12px] text-[#7d8997]">{PING_TEST_DURATION_MS / 1000}-second Cloudflare edge HTTP median · idle connection, not ICMP</span>
-          </div>
-          <div className="flex items-center gap-4">
-            {pingTestResult.state === 'success' && (
-              <span className="text-right">
-                <strong className="block text-[16px]">{pingTestResult.latency} ms</strong>
-                <span className="block text-[11px] text-[#7d8997]">{pingTestResult.responses}/{pingTestResult.total} probes replied</span>
-              </span>
-            )}
-            {pingTestResult.state === 'failed' && (
-              <span className="text-[13px] font-semibold text-[#c43d3d]">No response</span>
-            )}
-            <button
-              type="button"
-              className="rounded-[9px] border border-[#ccd5df] bg-white px-4 py-2.5 text-[13px] font-bold text-[#405064] disabled:cursor-not-allowed disabled:opacity-50"
-              onClick={pingTestResult.state === 'running' ? stopPingTest : runPingTest}
-              disabled={speedTestResult.state === 'running'}
-            >
-              {pingTestResult.state === 'running'
-                ? 'Stop latency test'
-                : 'Test idle latency'}
-            </button>
-          </div>
-          {pingTestResult.state === 'running' && (
-            <div className="col-span-2 mt-4 grid grid-cols-[130px_130px_1fr] gap-4 border-t border-[#edf1f4] pt-4">
-              <div>
-                <span className="block text-[10px] font-bold tracking-[0.12em] text-[#7d8997]">LAST SAMPLE</span>
-                <strong className="mt-1 block text-[#16875c]" key={pingTestResult.completed}>
-                  {pingTestResult.completed === 0
-                    ? 'Waiting…'
-                    : pingTestResult.latestLatency === null
-                      ? 'No response'
-                      : `${Math.round(pingTestResult.latestLatency)} ms`}
-                </strong>
-              </div>
-              <div>
-                <span className="block text-[10px] font-bold tracking-[0.12em] text-[#7d8997]">MEDIAN SO FAR</span>
-                <strong className="mt-1 block">
-                  {pingTestResult.median === null
-                    ? '—'
-                    : `${Math.round(pingTestResult.median)} ms`}
-                </strong>
-              </div>
-              <div className="text-[#16875c]">
-                <LiveWaveform
-                  samples={pingTestResult.samples}
-                  durationMs={PING_TEST_DURATION_MS}
-                />
-                <small className="block text-right text-[11px] text-[#7d8997]">{pingTestResult.responses}/{pingTestResult.total} replies</small>
-              </div>
-            </div>
-          )}
-          {pingTestResult.state === 'success' && (
-            <div className="col-span-2 mt-3 text-[#16875c]">
-              <LiveWaveform
-                samples={pingTestResult.samples}
-                durationMs={pingTestResult.samples[pingTestResult.samples.length - 1]?.elapsedMs ?? 1}
-              />
-            </div>
-          )}
-        </div>
-
-        <section className="mt-5 rounded-[14px] border border-[#dde3ea] bg-white px-5 py-5" aria-live="polite">
-          <div className="flex items-center justify-between">
+        <section className="overflow-hidden border border-neutral-300 bg-white shadow-[0_16px_40px_-34px_rgba(0,0,0,0.35)]" aria-live="polite">
+          <div className="flex items-center justify-between gap-4 px-5 py-5 sm:px-6">
             <div>
-              <h2 className="m-0 text-[16px]">Speed test</h2>
-              <p className="mt-1 mb-0 text-[12px] text-[#7d8997]">Up to 20 sec · max 100 MB down / 50 MB up</p>
+              <span className="text-[9px] font-bold tracking-[0.16em] text-neutral-500">NETWORK TOOLS</span>
+              <h2 className="mt-1 mb-0 text-[19px] font-semibold tracking-[-0.03em]">Speed test</h2>
+              <p className="mt-1 mb-0 text-[12px] text-neutral-600">Up to 32 sec · max 100 MB down / 50 MB up</p>
             </div>
             <button
               type="button"
-              className="rounded-[9px] bg-[#0d1b2a] px-4 py-2.5 text-[13px] font-bold text-white disabled:cursor-not-allowed disabled:opacity-50"
+              className={`shrink-0 border border-black px-4 py-3 text-[12px] font-bold transition-colors ${speedTestResult.state === 'running' ? 'bg-white text-black hover:bg-neutral-200' : 'bg-black text-white hover:bg-neutral-800'}`}
               onClick={speedTestResult.state === 'running' ? stopSpeedTest : runSpeedTest}
-              disabled={pingTestResult.state === 'running'}
             >
               {speedTestResult.state === 'running'
                 ? 'Stop test'
                 : 'Run speed test'}
             </button>
           </div>
+          <div className="border-t border-neutral-200 px-5 py-5 sm:px-6">
           {speedTestResult.state === 'success' && (
-            <div className="mt-5 grid grid-cols-3 gap-4">
-              <div className="rounded-xl bg-[#f4f7f9] px-4 py-3 text-[#16875c]">
-                <span className="block text-[10px] font-bold tracking-[0.12em] text-[#7d8997]">DOWNLOAD</span>
-                <strong className="mt-1 block text-[28px] text-[#0d1b2a]">{speedTestResult.downloadMbps}<small className="ml-1 text-[12px] text-[#7d8997]">Mbps</small></strong>
-                <LiveWaveform
-                  samples={speedTestResult.downloadSamples}
-                  durationMs={speedTestResult.downloadSamples[speedTestResult.downloadSamples.length - 1]?.elapsedMs ?? 1}
-                />
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
+              <div className="border border-neutral-300 bg-neutral-50 p-4 text-black">
+                <span className="block text-[9px] font-bold tracking-[0.14em] text-neutral-600">DOWNLOAD</span>
+                <strong className="mt-2 block text-[27px] leading-none font-semibold tracking-[-0.05em] text-black">{speedTestResult.downloadMbps}<small className="ml-1.5 text-[11px] font-medium tracking-normal text-neutral-600">Mbps</small></strong>
+                <div className="mt-3"><LiveWaveform samples={speedTestResult.downloadSamples} durationMs={speedTestResult.downloadSamples[speedTestResult.downloadSamples.length - 1]?.elapsedMs ?? 1} /></div>
               </div>
-              <div className="rounded-xl bg-[#f4f7f9] px-4 py-3 text-[#16875c]">
-                <span className="block text-[10px] font-bold tracking-[0.12em] text-[#7d8997]">UPLOAD</span>
-                <strong className="mt-1 block text-[28px] text-[#0d1b2a]">{speedTestResult.uploadMbps}<small className="ml-1 text-[12px] text-[#7d8997]">Mbps</small></strong>
-                <LiveWaveform
-                  samples={speedTestResult.uploadSamples}
-                  durationMs={speedTestResult.uploadSamples[speedTestResult.uploadSamples.length - 1]?.elapsedMs ?? 1}
-                />
+              <div className="border border-neutral-300 bg-neutral-50 p-4 text-black">
+                <span className="block text-[9px] font-bold tracking-[0.14em] text-neutral-600">UPLOAD</span>
+                <strong className="mt-2 block text-[27px] leading-none font-semibold tracking-[-0.05em] text-black">{speedTestResult.uploadMbps}<small className="ml-1.5 text-[11px] font-medium tracking-normal text-neutral-600">Mbps</small></strong>
+                <div className="mt-3"><LiveWaveform samples={speedTestResult.uploadSamples} durationMs={speedTestResult.uploadSamples[speedTestResult.uploadSamples.length - 1]?.elapsedMs ?? 1} /></div>
               </div>
-              <div className="rounded-xl bg-[#f4f7f9] px-4 py-3">
-                <span className="block text-[10px] font-bold tracking-[0.12em] text-[#7d8997]">LOADED LATENCY</span>
-                <strong className="mt-1 block text-[28px] text-[#0d1b2a]">
-                  {speedTestResult.loadedLatencyMs === null
-                    ? '—'
-                    : `${Math.round(speedTestResult.loadedLatencyMs)} ms`}
+              <div className="border border-neutral-300 bg-neutral-100 p-4">
+                <span className="block text-[9px] font-bold tracking-[0.14em] text-neutral-600">IDLE LATENCY</span>
+                <strong className="mt-2 block text-[27px] leading-none font-semibold tracking-[-0.05em] text-black">
+                  {speedTestResult.idleLatencyMs === null ? '—' : `${Math.round(speedTestResult.idleLatencyMs)} ms`}
                 </strong>
-                <span className="text-[11px] text-[#7d8997]">During download and upload</span>
+                <p className="mt-2 mb-0 text-[10px] text-neutral-600">Before download and upload</p>
+              </div>
+              <div className="border border-neutral-300 bg-neutral-100 p-4">
+                <span className="block text-[9px] font-bold tracking-[0.14em] text-neutral-600">LOADED LATENCY</span>
+                <strong className="mt-2 block text-[27px] leading-none font-semibold tracking-[-0.05em] text-black">
+                  {speedTestResult.loadedLatencyMs === null ? '—' : `${Math.round(speedTestResult.loadedLatencyMs)} ms`}
+                </strong>
+                <p className="mt-2 mb-0 text-[10px] text-neutral-600">While download and upload are active</p>
               </div>
             </div>
           )}
           {speedTestResult.state === 'running' && (
-            <div className="mt-5 grid grid-cols-[1fr_1fr_1fr_2fr] items-end gap-4">
-              <div>
-                <span className="block text-[10px] font-bold tracking-[0.12em] text-[#7d8997]">DOWNLOAD</span>
-                <strong className="mt-1 block text-[18px]">
-                  {speedTestResult.downloadMbps === null
-                    ? '—'
-                    : `${speedTestResult.downloadMbps.toFixed(1)} Mbps`}
-                </strong>
+            <div>
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                <div className="border border-neutral-300 bg-neutral-50 p-3.5">
+                  <span className="block text-[9px] font-bold tracking-[0.12em] text-neutral-600">DOWNLOAD</span>
+                  <strong className="mt-2 block text-[17px] font-semibold text-black">{speedTestResult.downloadMbps === null ? '—' : `${speedTestResult.downloadMbps.toFixed(1)} Mbps`}</strong>
+                </div>
+                <div className="border border-neutral-300 bg-neutral-50 p-3.5">
+                  <span className="block text-[9px] font-bold tracking-[0.12em] text-neutral-600">UPLOAD</span>
+                  <strong className="mt-2 block text-[17px] font-semibold text-black">{speedTestResult.uploadMbps === null ? '—' : `${speedTestResult.uploadMbps.toFixed(1)} Mbps`}</strong>
+                </div>
+                <div className="border border-neutral-300 bg-neutral-100 p-3.5">
+                  <span className="block text-[9px] font-bold tracking-[0.12em] text-neutral-600">IDLE LATENCY</span>
+                  <strong className="mt-2 block text-[17px] font-semibold text-black">
+                    {speedTestResult.idleLatencyMs === null ? 'Measuring...' : `${Math.round(speedTestResult.idleLatencyMs)} ms`}
+                  </strong>
+                </div>
+                <div className="border border-neutral-300 bg-neutral-100 p-3.5">
+                  <span className="block text-[9px] font-bold tracking-[0.12em] text-neutral-600">LOADED LATENCY</span>
+                  <strong className="mt-2 block text-[17px] font-semibold text-black">{speedTestResult.loadedLatencyMs === null ? '—' : `${Math.round(speedTestResult.loadedLatencyMs)} ms`}</strong>
+                </div>
               </div>
-              <div>
-                <span className="block text-[10px] font-bold tracking-[0.12em] text-[#7d8997]">UPLOAD</span>
-                <strong className="mt-1 block text-[18px]">
-                  {speedTestResult.uploadMbps === null
-                    ? '—'
-                    : `${speedTestResult.uploadMbps.toFixed(1)} Mbps`}
-                </strong>
+              <div className="mt-4 text-black">
+                {speedTestResult.phase !== 'idle' && (
+                  <LiveWaveform
+                    samples={speedTestResult.phase === 'download'
+                      ? speedTestResult.downloadSamples
+                      : speedTestResult.uploadSamples}
+                    durationMs={SPEED_PHASE_TIMEOUT_MS}
+                  />
+                )}
               </div>
-              <div>
-                <span className="block text-[10px] font-bold tracking-[0.12em] text-[#7d8997]">LOADED LATENCY</span>
-                <strong className="mt-1 block text-[18px]">
-                  {speedTestResult.loadedLatencyMs === null
-                    ? '—'
-                    : `${Math.round(speedTestResult.loadedLatencyMs)} ms`}
-                </strong>
-              </div>
-              <div className="text-[#16875c]">
-                <LiveWaveform
-                  samples={speedTestResult.phase === 'download'
-                    ? speedTestResult.downloadSamples
-                    : speedTestResult.uploadSamples}
-                  durationMs={SPEED_PHASE_TIMEOUT_MS}
-                />
-              </div>
+              <p className="mt-2 mb-0 text-[10px] font-medium text-neutral-600">
+                {speedTestResult.phase === 'idle'
+                  ? 'Measuring idle latency before network load…'
+                  : `Measuring ${speedTestResult.phase} performance and latency under load…`}
+              </p>
             </div>
           )}
           {speedTestResult.state === 'failed' && (
-            <p className="mt-4 mb-0 text-[13px] font-semibold text-[#c43d3d]">The speed test couldn’t finish. Check your connection and try again.</p>
+            <div className="border border-neutral-500 bg-neutral-100 px-4 py-3 text-[12px] font-medium text-black">
+              The speed test couldn’t finish. Check your connection and try again.
+            </div>
           )}
+          {speedTestResult.state === 'idle' && (
+            <div className="flex min-h-[145px] flex-col items-center justify-center border border-dashed border-neutral-400 bg-neutral-50 px-4 text-center">
+              <span className="grid size-10 place-items-center bg-neutral-200 text-black" aria-hidden="true">
+                <svg className="size-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round"><path d="M3 12h3l3-8 5 16 3-8h4" /></svg>
+              </span>
+              <p className="mt-3 mb-0 text-[13px] font-semibold text-black">Ready when you are</p>
+              <p className="mt-1 mb-0 text-[11px] text-neutral-600">Measure download, upload, idle latency, and loaded latency.</p>
+            </div>
+          )}
+          </div>
         </section>
+        </div>
 
-        <aside className="mt-5 flex gap-3 rounded-[12px] border border-[#dce5ee] bg-[#edf4fb] px-4 py-3.5 text-[12px] leading-relaxed text-[#52657a]">
-          <span className="grid size-5 shrink-0 place-items-center rounded-full bg-[#718398] text-[11px] font-bold text-white" aria-hidden="true">i</span>
-          <p className="m-0"><strong className="text-[#405064]">About this monitor</strong> — A check is sent every 3 seconds to confirm internet access over any available connection (Wi-Fi or Ethernet). Browsers don’t expose adapter-specific status, and background tabs may be throttled. Keep this page open for the fastest updates.</p>
+        <aside className="mt-5 flex items-start gap-3 border border-neutral-300 bg-neutral-100 px-4 py-4 text-[11px] leading-5 text-neutral-700 sm:px-5">
+          <span className="mt-0.5 grid size-5 shrink-0 place-items-center bg-black text-[10px] font-bold text-white" aria-hidden="true">i</span>
+          <p className="m-0"><strong className="font-semibold text-black">About this monitor</strong> — It checks internet access every 3 seconds and records interruptions lasting longer than 3 seconds. Browsers don’t expose adapter-specific status, and background tabs may be throttled. Your history stays on this device.</p>
         </aside>
       </section>
-      <footer className="mx-auto flex max-w-[1120px] items-center justify-between px-6 py-6 text-[10px] font-bold tracking-[0.1em] text-[#7d8997]"><span>LINKWATCH</span><span className="font-normal normal-case tracking-normal">Monitoring runs in this browser tab</span></footer>
+      <footer className="mx-auto flex max-w-[1240px] items-center justify-between border-t border-neutral-300 px-5 py-5 text-[9px] font-bold tracking-[0.12em] text-neutral-600 sm:px-8">
+        <span>LINKWATCH</span>
+        <span className="font-normal normal-case tracking-normal">Monitoring runs in this browser tab</span>
+      </footer>
     </main>
   )
 }
