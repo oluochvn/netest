@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from 'react'
-import './App.css'
 
 type ConnectionEvent = {
   id: string
@@ -53,8 +52,9 @@ type SpeedTestResult =
 const STORAGE_KEY = 'linkwatch-events'
 const SPEED_TEST_URL = 'https://speed.cloudflare.com'
 const CONNECTIVITY_CHECK_URL = `${SPEED_TEST_URL}/__down?bytes=0`
-const CHECK_INTERVAL_MS = 1000
+const CHECK_INTERVAL_MS = 3000
 const CHECK_TIMEOUT_MS = 900
+const DISCONNECT_CONFIRMATION_MS = 3000
 const PING_TEST_DURATION_MS = 10000
 const PING_SAMPLE_INTERVAL_MS = 1000
 const PING_SAMPLE_COUNT = Math.ceil(PING_TEST_DURATION_MS / PING_SAMPLE_INTERVAL_MS)
@@ -295,9 +295,9 @@ function LiveWaveform({ samples, durationMs }: { samples: SignalSample[]; durati
   const lastPoint = coordinates[coordinates.length - 1]
 
   return (
-    <svg className="live-waveform" viewBox="0 0 300 32" aria-hidden="true">
-      <path className="live-wave-line" d={path} />
-      <circle className="live-wave-head" cx={lastPoint.x} cy={lastPoint.y} r="2.2" />
+    <svg className="h-8 w-full" viewBox="0 0 300 32" aria-hidden="true">
+      <path d={path} fill="none" stroke="currentColor" strokeWidth="1.5" />
+      <circle cx={lastPoint.x} cy={lastPoint.y} r="2.2" fill="currentColor" />
     </svg>
   )
 }
@@ -317,6 +317,19 @@ function App() {
     let disposed = false
     let networkEventVersion = 0
     let activeController: AbortController | null = null
+    let disconnectConfirmationTimer: number | null = null
+    let finalConfirmationController: AbortController | null = null
+
+    const cancelPendingDisconnect = () => {
+      if (disconnectConfirmationTimer !== null) {
+        window.clearTimeout(disconnectConfirmationTimer)
+        disconnectConfirmationTimer = null
+      }
+      if (finalConfirmationController !== null) {
+        finalConfirmationController.abort()
+        finalConfirmationController = null
+      }
+    }
 
     const recordDisconnect = () => {
       const timestamp = new Date().toISOString()
@@ -328,6 +341,7 @@ function App() {
     }
 
     const recordReconnect = () => {
+      cancelPendingDisconnect()
       const timestamp = new Date().toISOString()
       setIsOnline(true)
       setEvents((current) => {
@@ -337,6 +351,45 @@ function App() {
           index === activeIndex ? { ...event, reconnectedAt: timestamp } : event,
         )
       })
+    }
+
+    const confirmDisconnect = async () => {
+      if (disposed) return
+      disconnectConfirmationTimer = null
+
+      const controller = new AbortController()
+      const confirmationNetworkEventVersion = networkEventVersion
+      finalConfirmationController = controller
+      const timeout = window.setTimeout(() => controller.abort(), CHECK_TIMEOUT_MS)
+
+      try {
+        const response = await fetch(CONNECTIVITY_CHECK_URL, {
+          cache: 'no-store',
+          signal: controller.signal,
+        })
+        if (!response.ok) throw new Error(`Final connectivity check returned HTTP ${response.status}.`)
+        if (!disposed && confirmationNetworkEventVersion === networkEventVersion) {
+          recordReconnect()
+        }
+      } catch {
+        if (
+          !disposed &&
+          confirmationNetworkEventVersion === networkEventVersion &&
+          finalConfirmationController === controller
+        ) {
+          recordDisconnect()
+        }
+      } finally {
+        window.clearTimeout(timeout)
+        if (finalConfirmationController === controller) finalConfirmationController = null
+      }
+    }
+
+    const scheduleDisconnectConfirmation = () => {
+      if (disconnectConfirmationTimer !== null) return
+      disconnectConfirmationTimer = window.setTimeout(() => {
+        void confirmDisconnect()
+      }, DISCONNECT_CONFIRMATION_MS)
     }
 
     const checkConnectivity = async () => {
@@ -359,7 +412,7 @@ function App() {
         }
       } catch {
         if (!disposed && currentNetworkEventVersion === networkEventVersion) {
-          recordDisconnect()
+          scheduleDisconnectConfirmation()
         }
       } finally {
         window.clearTimeout(timeout)
@@ -374,11 +427,12 @@ function App() {
     const handleOffline = () => {
       networkEventVersion += 1
       activeController?.abort()
-      recordDisconnect()
+      scheduleDisconnectConfirmation()
     }
 
     const handleOnline = () => {
       networkEventVersion += 1
+      cancelPendingDisconnect()
       void checkConnectivity()
     }
 
@@ -391,6 +445,7 @@ function App() {
     return () => {
       disposed = true
       activeController?.abort()
+      cancelPendingDisconnect()
       window.removeEventListener('offline', handleOffline)
       window.removeEventListener('online', handleOnline)
       window.clearInterval(probe)
@@ -560,11 +615,11 @@ function App() {
   }
 
   return (
-    <main className="app-shell">
-      <header className="topbar">
-        <a className="brand" href="#" aria-label="Linkwatch home">
-          <span className="brand-mark" aria-hidden="true">
-            <svg viewBox="0 0 24 24" fill="none">
+    <main className="min-h-screen bg-[#f4f6f8] font-sans text-[#0d1b2a]">
+      <header className="border-b border-[#dde3ea] bg-white">
+        <a className="mx-auto flex h-[72px] max-w-[1120px] items-center gap-2.5 px-6 text-[18px] font-bold tracking-[-0.02em] no-underline" href="#" aria-label="Linkwatch home">
+          <span className="grid size-8 place-items-center rounded-[10px] bg-[#0d1b2a] text-white" aria-hidden="true">
+            <svg className="size-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
               <path d="M8.5 15.5 6.8 17.2a3.1 3.1 0 0 1-4.4-4.4l4-4a3.1 3.1 0 0 1 4.4 0" />
               <path d="m15.5 8.5 1.7-1.7a3.1 3.1 0 0 1 4.4 4.4l-4 4a3.1 3.1 0 0 1-4.4 0" />
               <path d="m8 16 8-8" />
@@ -574,28 +629,28 @@ function App() {
         </a>
       </header>
 
-      <section className="page-content">
-        <div className="intro">
-          <h1>Network status</h1>
-          <p className="intro-description">Checking your internet connection every second. History stays on this device.</p>
+      <section className="mx-auto max-w-[1120px] px-6 pb-8 pt-12">
+        <div className="mb-6">
+          <h1 className="m-0 text-[32px] leading-tight font-bold tracking-[-0.03em]">Network status</h1>
+          <p className="mt-2 mb-0 text-[15px] text-[#617083]">Checking your internet connection every 3 seconds. History stays on this device.</p>
         </div>
 
-        <section className={`status-card ${isOnline ? 'is-online' : 'is-offline'}`} aria-live="polite">
-          <div className="status-icon" aria-hidden="true">
+        <section className={`grid grid-cols-[56px_minmax(0,1fr)_auto] items-center gap-5 rounded-[18px] border px-6 py-7 ${isOnline ? 'border-[#b8dec9] bg-[#eef8f2]' : 'border-[#efc3c3] bg-[#fff2f2]'}`} aria-live="polite">
+          <div className={`grid size-14 place-items-center rounded-full ${isOnline ? 'bg-[#16875c] text-white' : 'bg-[#c43d3d] text-white'}`} aria-hidden="true">
             {isOnline ? (
-              <svg viewBox="0 0 24 24" fill="none"><path d="M5 12.5 9.2 17 19 7" /></svg>
+              <svg className="size-7" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M5 12.5 9.2 17 19 7" /></svg>
             ) : (
-              <svg viewBox="0 0 24 24" fill="none"><path d="m7 7 10 10M17 7 7 17" /></svg>
+              <svg className="size-7" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"><path d="m7 7 10 10M17 7 7 17" /></svg>
             )}
           </div>
-          <div className="status-copy">
-            <span className="status-kicker">{isOnline ? 'ALL CLEAR' : 'CONNECTION LOST'}</span>
-            <h2>{isOnline ? 'You’re connected' : 'You’re offline'}</h2>
-            <p>{isOnline ? 'We’re keeping an eye on your connection.' : 'We’ll log the moment you’re back.'}</p>
+          <div>
+            <span className={`text-[11px] font-bold tracking-[0.14em] ${isOnline ? 'text-[#16875c]' : 'text-[#c43d3d]'}`}>{isOnline ? 'ALL CLEAR' : 'CONNECTION LOST'}</span>
+            <h2 className="mt-1 mb-1 text-[24px] leading-tight">{isOnline ? 'You’re connected' : 'You’re offline'}</h2>
+            <p className="m-0 text-[14px] text-[#617083]">{isOnline ? 'We’re keeping an eye on your connection.' : 'We’ll log the moment you’re back.'}</p>
           </div>
-          <div className="status-since">
-            <span>{isOnline ? 'MONITORING SINCE' : 'DISCONNECTED FOR'}</span>
-            <strong>
+          <div className="text-right">
+            <span className="block text-[10px] font-bold tracking-[0.12em] text-[#7d8997]">{isOnline ? 'MONITORING SINCE' : 'DISCONNECTED FOR'}</span>
+            <strong className="mt-1 block text-[14px]">
               {isOnline
                 ? formatTime(monitoringSince)
                 : activeEvent
@@ -605,50 +660,50 @@ function App() {
           </div>
         </section>
 
-        <div className="history-heading">
+        <div className="mt-10 mb-4 flex items-end justify-between">
           <div>
-            <h2>Connection history</h2>
-            <p>Disconnects and restorations are listed separately.</p>
+            <h2 className="m-0 text-[20px] font-bold">Connection history</h2>
+            <p className="mt-1 mb-0 text-[13px] text-[#617083]">Disconnects and restorations are listed separately.</p>
           </div>
-          <div className="history-actions">
-            <span className="history-count">{historyEntries.length} {historyEntries.length === 1 ? 'event' : 'events'}</span>
+          <div className="flex items-center gap-3">
+            <span className="text-[12px] text-[#7d8997]">{historyEntries.length} {historyEntries.length === 1 ? 'event' : 'events'}</span>
             {events.length > 0 && (
-              <button type="button" className="clear-button" onClick={clearHistory}>Clear history</button>
+              <button type="button" className="rounded-lg border border-[#d6dde5] bg-white px-3 py-2 text-[12px] font-semibold text-[#405064] hover:bg-[#f8fafb]" onClick={clearHistory}>Clear history</button>
             )}
           </div>
         </div>
 
         {events.length === 0 ? (
-          <div className="empty-state">
-            <span className="empty-icon" aria-hidden="true">
-              <svg viewBox="0 0 24 24" fill="none"><path d="M4 12h4l2.2-6 3.6 12 2.2-6H20" /></svg>
+          <div className="flex min-h-40 flex-col items-center justify-center rounded-[14px] border border-[#dde3ea] bg-white text-center">
+            <span className="mb-3 grid size-11 place-items-center rounded-full bg-[#edf2f6] text-[#7d8997]" aria-hidden="true">
+              <svg className="size-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M4 12h4l2.2-6 3.6 12 2.2-6H20" /></svg>
             </span>
-            <strong>No interruptions recorded</strong>
-            <p>Disconnects will show up here with their start and return times.</p>
+            <strong className="text-[14px]">No interruptions recorded</strong>
+            <p className="mt-1 mb-0 text-[13px] text-[#7d8997]">Disconnects will show up here with their start and return times.</p>
           </div>
         ) : (
-          <div className="event-table-wrap">
-            <table className="event-table">
-              <thead>
+          <div className="overflow-hidden rounded-[14px] border border-[#dde3ea] bg-white">
+            <table className="w-full border-collapse text-left">
+              <thead className="border-b border-[#e7ecf1] text-[10px] font-bold tracking-[0.12em] text-[#7d8997]">
                 <tr>
-                  <th scope="col">EVENT</th>
-                  <th scope="col">TIME</th>
-                  <th scope="col">DURATION</th>
+                  <th className="px-5 py-3" scope="col">EVENT</th>
+                  <th className="px-5 py-3" scope="col">TIME</th>
+                  <th className="px-5 py-3" scope="col">DURATION</th>
                 </tr>
               </thead>
               <tbody>
                 {historyEntries.map((entry) => (
-                  <tr className={`event-row event-${entry.kind}`} key={entry.id}>
-                    <td>
-                      <span className="event-title">
-                        <span className={`event-marker ${entry.kind === 'restored' ? 'resolved' : 'active'}`} aria-hidden="true">
+                  <tr className="border-b border-[#edf1f4] text-[13px] last:border-0" key={entry.id}>
+                    <td className="px-5 py-4">
+                      <span className="flex items-center gap-2.5">
+                        <span className={`grid size-6 place-items-center rounded-full text-[11px] font-bold ${entry.kind === 'restored' ? 'bg-[#dff3e7] text-[#16875c]' : 'bg-[#ffe5e5] text-[#c43d3d]'}`} aria-hidden="true">
                           {entry.kind === 'restored' ? '✓' : '!'}
                         </span>
                         <span>{entry.kind === 'restored' ? 'Connection restored' : 'Connection lost'}</span>
                       </span>
                     </td>
-                    <td><time dateTime={entry.timestamp}>{formatTime(entry.timestamp)}</time></td>
-                    <td className="event-duration">{entry.duration ?? '—'}</td>
+                    <td className="px-5 py-4 text-[#617083]"><time dateTime={entry.timestamp}>{formatTime(entry.timestamp)}</time></td>
+                    <td className="px-5 py-4 text-[#617083]">{entry.duration ?? '—'}</td>
                   </tr>
                 ))}
               </tbody>
@@ -656,37 +711,37 @@ function App() {
           </div>
         )}
 
-        <div className="ping-test" aria-live="polite">
-          <div className="ping-test-copy">
-            <strong>Ping latency</strong>
-            <span>{PING_TEST_DURATION_MS / 1000}-second HTTP probe median · not ICMP</span>
+        <div className="mt-5 grid grid-cols-[1fr_auto] items-center rounded-[14px] border border-[#dde3ea] bg-white px-5 py-4" aria-live="polite">
+          <div className="flex flex-col">
+            <strong className="text-[14px]">Idle latency</strong>
+            <span className="mt-1 text-[12px] text-[#7d8997]">{PING_TEST_DURATION_MS / 1000}-second HTTP probe median · idle connection</span>
           </div>
-          <div className="ping-test-action">
+          <div className="flex items-center gap-4">
             {pingTestResult.state === 'success' && (
-              <span className="ping-result">
-                <strong>{pingTestResult.latency} ms</strong>
-                <span>{pingTestResult.responses}/{pingTestResult.total} probes replied</span>
+              <span className="text-right">
+                <strong className="block text-[16px]">{pingTestResult.latency} ms</strong>
+                <span className="block text-[11px] text-[#7d8997]">{pingTestResult.responses}/{pingTestResult.total} probes replied</span>
               </span>
             )}
             {pingTestResult.state === 'failed' && (
-              <span className="ping-result ping-failed">No response</span>
+              <span className="text-[13px] font-semibold text-[#c43d3d]">No response</span>
             )}
             <button
               type="button"
-              className="ping-button"
+              className="rounded-[9px] border border-[#ccd5df] bg-white px-4 py-2.5 text-[13px] font-bold text-[#405064] disabled:cursor-not-allowed disabled:opacity-50"
               onClick={pingTestResult.state === 'running' ? stopPingTest : runPingTest}
               disabled={speedTestResult.state === 'running'}
             >
               {pingTestResult.state === 'running'
-                ? 'Stop ping test'
-                : 'Run ping test'}
+                ? 'Stop latency test'
+                : 'Test idle latency'}
             </button>
           </div>
           {pingTestResult.state === 'running' && (
-            <div className="ping-test-live">
+            <div className="col-span-2 mt-4 grid grid-cols-[130px_130px_1fr] gap-4 border-t border-[#edf1f4] pt-4">
               <div>
-                <span>LAST SAMPLE</span>
-                <strong className="ping-sample-value" key={pingTestResult.completed}>
+                <span className="block text-[10px] font-bold tracking-[0.12em] text-[#7d8997]">LAST SAMPLE</span>
+                <strong className="mt-1 block text-[#16875c]" key={pingTestResult.completed}>
                   {pingTestResult.completed === 0
                     ? 'Waiting…'
                     : pingTestResult.latestLatency === null
@@ -695,24 +750,24 @@ function App() {
                 </strong>
               </div>
               <div>
-                <span>MEDIAN SO FAR</span>
-                <strong>
+                <span className="block text-[10px] font-bold tracking-[0.12em] text-[#7d8997]">MEDIAN SO FAR</span>
+                <strong className="mt-1 block">
                   {pingTestResult.median === null
                     ? '—'
                     : `${Math.round(pingTestResult.median)} ms`}
                 </strong>
               </div>
-              <div className="ping-test-progress">
+              <div className="text-[#16875c]">
                 <LiveWaveform
                   samples={pingTestResult.samples}
                   durationMs={PING_TEST_DURATION_MS}
                 />
-                <small>{pingTestResult.responses}/{pingTestResult.total} replies</small>
+                <small className="block text-right text-[11px] text-[#7d8997]">{pingTestResult.responses}/{pingTestResult.total} replies</small>
               </div>
             </div>
           )}
           {pingTestResult.state === 'success' && (
-            <div className="ping-test-final-wave">
+            <div className="col-span-2 mt-3 text-[#16875c]">
               <LiveWaveform
                 samples={pingTestResult.samples}
                 durationMs={pingTestResult.samples[pingTestResult.samples.length - 1]?.elapsedMs ?? 1}
@@ -721,15 +776,15 @@ function App() {
           )}
         </div>
 
-        <section className="speed-test" aria-live="polite">
-          <div className="speed-test-heading">
-            <div className="speed-test-copy">
-              <h2>Speed test</h2>
-              <p>Up to 20 sec · max 100 MB down / 50 MB up</p>
+        <section className="mt-5 rounded-[14px] border border-[#dde3ea] bg-white px-5 py-5" aria-live="polite">
+          <div className="flex items-center justify-between">
+            <div>
+              <h2 className="m-0 text-[16px]">Speed test</h2>
+              <p className="mt-1 mb-0 text-[12px] text-[#7d8997]">Up to 20 sec · max 100 MB down / 50 MB up</p>
             </div>
             <button
               type="button"
-              className="speed-test-button"
+              className="rounded-[9px] bg-[#0d1b2a] px-4 py-2.5 text-[13px] font-bold text-white disabled:cursor-not-allowed disabled:opacity-50"
               onClick={speedTestResult.state === 'running' ? stopSpeedTest : runSpeedTest}
               disabled={pingTestResult.state === 'running'}
             >
@@ -739,18 +794,18 @@ function App() {
             </button>
           </div>
           {speedTestResult.state === 'success' && (
-            <div className="speed-test-results">
-              <div>
-                <span>DOWNLOAD</span>
-                <strong>{speedTestResult.downloadMbps}<small>Mbps</small></strong>
+            <div className="mt-5 grid grid-cols-2 gap-4">
+              <div className="rounded-xl bg-[#f4f7f9] px-4 py-3 text-[#16875c]">
+                <span className="block text-[10px] font-bold tracking-[0.12em] text-[#7d8997]">DOWNLOAD</span>
+                <strong className="mt-1 block text-[28px] text-[#0d1b2a]">{speedTestResult.downloadMbps}<small className="ml-1 text-[12px] text-[#7d8997]">Mbps</small></strong>
                 <LiveWaveform
                   samples={speedTestResult.downloadSamples}
                   durationMs={speedTestResult.downloadSamples[speedTestResult.downloadSamples.length - 1]?.elapsedMs ?? 1}
                 />
               </div>
-              <div>
-                <span>UPLOAD</span>
-                <strong>{speedTestResult.uploadMbps}<small>Mbps</small></strong>
+              <div className="rounded-xl bg-[#f4f7f9] px-4 py-3 text-[#16875c]">
+                <span className="block text-[10px] font-bold tracking-[0.12em] text-[#7d8997]">UPLOAD</span>
+                <strong className="mt-1 block text-[28px] text-[#0d1b2a]">{speedTestResult.uploadMbps}<small className="ml-1 text-[12px] text-[#7d8997]">Mbps</small></strong>
                 <LiveWaveform
                   samples={speedTestResult.uploadSamples}
                   durationMs={speedTestResult.uploadSamples[speedTestResult.uploadSamples.length - 1]?.elapsedMs ?? 1}
@@ -759,24 +814,24 @@ function App() {
             </div>
           )}
           {speedTestResult.state === 'running' && (
-            <div className="speed-test-live">
+            <div className="mt-5 grid grid-cols-[1fr_1fr_2fr] items-end gap-4">
               <div>
-                <span>DOWNLOAD</span>
-                <strong>
+                <span className="block text-[10px] font-bold tracking-[0.12em] text-[#7d8997]">DOWNLOAD</span>
+                <strong className="mt-1 block text-[18px]">
                   {speedTestResult.downloadMbps === null
                     ? '—'
                     : `${speedTestResult.downloadMbps.toFixed(1)} Mbps`}
                 </strong>
               </div>
               <div>
-                <span>UPLOAD</span>
-                <strong>
+                <span className="block text-[10px] font-bold tracking-[0.12em] text-[#7d8997]">UPLOAD</span>
+                <strong className="mt-1 block text-[18px]">
                   {speedTestResult.uploadMbps === null
                     ? '—'
                     : `${speedTestResult.uploadMbps.toFixed(1)} Mbps`}
                 </strong>
               </div>
-              <div className="speed-test-wave">
+              <div className="text-[#16875c]">
                 <LiveWaveform
                   samples={speedTestResult.phase === 'download'
                     ? speedTestResult.downloadSamples
@@ -787,16 +842,16 @@ function App() {
             </div>
           )}
           {speedTestResult.state === 'failed' && (
-            <p className="speed-test-error">The speed test couldn’t finish. Check your connection and try again.</p>
+            <p className="mt-4 mb-0 text-[13px] font-semibold text-[#c43d3d]">The speed test couldn’t finish. Check your connection and try again.</p>
           )}
         </section>
 
-        <aside className="info-note">
-          <span aria-hidden="true">i</span>
-          <p><strong>About this monitor</strong> — A check is sent every second to confirm internet access over any available connection (Wi-Fi or Ethernet). Browsers don’t expose adapter-specific status, and background tabs may be throttled. Keep this page open for the fastest updates.</p>
+        <aside className="mt-5 flex gap-3 rounded-[12px] border border-[#dce5ee] bg-[#edf4fb] px-4 py-3.5 text-[12px] leading-relaxed text-[#52657a]">
+          <span className="grid size-5 shrink-0 place-items-center rounded-full bg-[#718398] text-[11px] font-bold text-white" aria-hidden="true">i</span>
+          <p className="m-0"><strong className="text-[#405064]">About this monitor</strong> — A check is sent every 3 seconds to confirm internet access over any available connection (Wi-Fi or Ethernet). Browsers don’t expose adapter-specific status, and background tabs may be throttled. Keep this page open for the fastest updates.</p>
         </aside>
       </section>
-      <footer className="footer"><span>LINKWATCH</span><span>Monitoring runs in this browser tab</span></footer>
+      <footer className="mx-auto flex max-w-[1120px] items-center justify-between px-6 py-6 text-[10px] font-bold tracking-[0.1em] text-[#7d8997]"><span>LINKWATCH</span><span className="font-normal normal-case tracking-normal">Monitoring runs in this browser tab</span></footer>
     </main>
   )
 }
