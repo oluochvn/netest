@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import type { ReactNode } from 'react'
 
 type ConnectionEvent = {
   id: string
@@ -356,10 +357,62 @@ function LiveWaveform({ samples, durationMs }: { samples: SignalSample[]; durati
   const lastPoint = coordinates[coordinates.length - 1]
 
   return (
-    <svg className="h-8 w-full" viewBox="0 0 300 32" aria-hidden="true">
+    <svg viewBox="0 0 300 32" className="h-8 w-full text-stone-400" aria-hidden="true">
       <path d={path} fill="none" stroke="currentColor" strokeWidth="1.5" />
       <circle cx={lastPoint.x} cy={lastPoint.y} r="2.2" fill="currentColor" />
     </svg>
+  )
+}
+
+const GAUGE_SCALES = [10, 25, 50, 100, 250, 500, 1000]
+
+// A bare speedometer: one arc, one needle. The scale steps up as speed grows.
+function Speedometer({ value }: { value: number | null }) {
+  const max = GAUGE_SCALES.find((step) => (value ?? 0) <= step) ?? GAUGE_SCALES[GAUGE_SCALES.length - 1]
+  const fraction = Math.min(Math.max((value ?? 0) / max, 0), 1)
+  const angle = -90 + fraction * 180
+
+  return (
+    <svg viewBox="0 0 120 72" className="h-12 w-20 shrink-0 text-stone-900" aria-hidden="true">
+      <path d="M10 60 A50 50 0 0 1 110 60" fill="none" stroke="currentColor" strokeOpacity="0.2" strokeWidth="1.5" strokeLinecap="round" />
+      <line
+        x1="60"
+        y1="60"
+        x2="60"
+        y2="20"
+        stroke="currentColor"
+        strokeWidth="1.5"
+        strokeLinecap="round"
+        className="transition-transform duration-300 ease-out motion-reduce:transition-none"
+        style={{ transform: `rotate(${angle}deg)`, transformOrigin: '60px 60px' }}
+      />
+      <circle cx="60" cy="60" r="3" fill="currentColor" />
+      <text x="10" y="70" textAnchor="middle" fontSize="8" fill="currentColor" fillOpacity="0.5">0</text>
+      <text x="110" y="70" textAnchor="middle" fontSize="8" fill="currentColor" fillOpacity="0.5">{max}</text>
+    </svg>
+  )
+}
+
+function Stat({
+  label,
+  value,
+  unit,
+  children,
+}: {
+  label: string
+  value: string
+  unit: string
+  children?: ReactNode
+}) {
+  return (
+    <div className="min-w-0">
+      <dt className="text-sm text-stone-500">{label}</dt>
+      <dd className="mt-1 text-3xl font-light tabular-nums tracking-tight text-stone-900">
+        {value}
+        {value !== '—' && <span className="ml-1 text-sm font-normal text-stone-500">{unit}</span>}
+      </dd>
+      {children && <div className="mt-2">{children}</div>}
+    </div>
   )
 }
 
@@ -676,235 +729,176 @@ function App() {
     setSpeedTestResult({ state: 'idle' })
   }
 
+  const speed =
+    speedTestResult.state === 'running' || speedTestResult.state === 'success'
+      ? speedTestResult
+      : null
+  const isRunning = speedTestResult.state === 'running'
+  const rate = (value: number | null | undefined) =>
+    value === null || value === undefined ? '—' : value.toFixed(1)
+  const latency = (value: number | null | undefined) =>
+    value === null || value === undefined ? '—' : `${Math.round(value)}`
+
+  const focusRing =
+    'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-stone-900'
+
   return (
-    <main className="min-h-screen bg-white font-sans text-black">
-      <header className="border-b border-neutral-200 bg-white">
-        <div className="mx-auto flex h-[72px] max-w-[1240px] items-center px-5 sm:px-8">
-        <a className="flex items-center gap-3 text-[17px] font-bold tracking-[-0.04em] text-black no-underline" href="#" aria-label="Linkwatch home">
-          <span className="grid size-9 place-items-center bg-black text-white" aria-hidden="true">
-            <svg className="size-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M8.5 15.5 6.8 17.2a3.1 3.1 0 0 1-4.4-4.4l4-4a3.1 3.1 0 0 1 4.4 0" />
-              <path d="m15.5 8.5 1.7-1.7a3.1 3.1 0 0 1 4.4 4.4l-4 4a3.1 3.1 0 0 1-4.4 0" />
-              <path d="m8 16 8-8" />
-            </svg>
-          </span>
-          <span>linkwatch</span>
-        </a>
-        </div>
-      </header>
+    <main className="min-h-screen bg-[#eff6ee] px-4 py-8 text-stone-900 antialiased sm:px-8 sm:py-12">
+      <div className="mx-auto w-full max-w-4xl">
+        <header>
+          <p className="text-sm font-medium tracking-tight text-stone-500">linkwatch</p>
+        </header>
 
-      <section className="mx-auto max-w-[1240px] px-5 pb-10 pt-9 sm:px-8 sm:pt-12">
-        <div className="mb-7 flex flex-col justify-between gap-5 sm:flex-row sm:items-end">
-          <div>
-            <span className="text-[10px] font-bold tracking-[0.18em] text-neutral-600">YOUR NETWORK, AT A GLANCE</span>
-            <h1 className="mt-2 mb-0 text-[36px] leading-[1.05] font-semibold tracking-[-0.055em] sm:text-[46px]">Connection overview</h1>
-            <p className="mt-3 mb-0 max-w-[560px] text-[14px] leading-6 text-neutral-600">A clear view of your connection health, speed tests, and interruptions.</p>
+        <section className="mt-12" aria-live="polite">
+          <div className="flex items-center gap-3">
+            <span
+              aria-hidden="true"
+              className={`size-2.5 rounded-full ${isOnline ? 'bg-emerald-600' : 'bg-red-600'}`}
+            />
+            <h1 className="text-3xl font-semibold tracking-tight">
+              {isOnline ? 'Connected' : 'Offline'}
+            </h1>
           </div>
-          <span className="w-fit border border-neutral-300 bg-white px-3.5 py-2 text-[11px] font-medium text-neutral-700">Checks every 3 seconds</span>
-        </div>
-
-        <section className={`relative overflow-hidden border border-black px-6 py-7 shadow-[0_12px_30px_-24px_rgba(0,0,0,0.5)] sm:px-9 sm:py-9 ${isOnline ? 'bg-black text-white' : 'bg-white text-black'}`} aria-live="polite">
-          <div className="flex flex-col gap-7 sm:flex-row sm:items-center sm:justify-between">
-          <div className="flex items-start gap-4">
-          <div className={`mt-1 grid size-12 shrink-0 place-items-center ${isOnline ? 'bg-white text-black' : 'bg-black text-white'}`} aria-hidden="true">
-            {isOnline ? (
-              <svg className="size-7" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="m9.2 17.4-5.5-5.5 1.8-1.8 3.7 3.7 9.3-9.3 1.8 1.8z" /></svg>
-            ) : (
-              <svg className="size-7" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"><path d="m7 7 10 10M17 7 7 17" /></svg>
-            )}
-          </div>
-          <div>
-            <span className={`text-[10px] font-bold tracking-[0.17em] ${isOnline ? 'text-neutral-300' : 'text-neutral-600'}`}>{isOnline ? 'CONNECTION HEALTHY' : 'CONNECTION LOST'}</span>
-            <h2 className="mt-1 mb-1 text-[26px] leading-tight font-semibold tracking-[-0.035em] sm:text-[30px]">{isOnline ? 'You’re connected' : 'You’re offline'}</h2>
-            <p className={`m-0 text-[13px] ${isOnline ? 'text-neutral-300' : 'text-neutral-600'}`}>{isOnline ? 'Your connection is being monitored in this tab.' : 'We’ll record the restoration when service returns.'}</p>
-          </div>
-          </div>
-          <div className={`grid grid-cols-2 gap-6 border-t pt-5 sm:min-w-[320px] sm:border-t-0 sm:border-l sm:pl-9 sm:pt-0 ${isOnline ? 'border-white/20' : 'border-neutral-300'}`}>
-            <div>
-            <span className={`block text-[9px] font-bold tracking-[0.15em] ${isOnline ? 'text-neutral-400' : 'text-neutral-500'}`}>{isOnline ? 'MONITORING SINCE' : 'DISCONNECTED FOR'}</span>
-            <strong className="mt-2 block text-[13px] font-medium">
-              {isOnline
-                ? formatTime(monitoringSince)
-                : activeEvent
-                  ? formatDuration(activeEvent.disconnectedAt, new Date(now).toISOString())
-                  : '—'}
-            </strong>
-            </div>
-            <div>
-              <span className={`block text-[9px] font-bold tracking-[0.15em] ${isOnline ? 'text-neutral-400' : 'text-neutral-500'}`}>HISTORY</span>
-              <strong className="mt-2 block text-[13px] font-medium">{events.length} {events.length === 1 ? 'interruption' : 'interruptions'}</strong>
-            </div>
-          </div>
-          </div>
+          <p className="mt-3 text-stone-600">
+            {isOnline
+              ? `Monitoring since ${formatTime(monitoringSince)}`
+              : activeEvent
+                ? `Disconnected for ${formatDuration(activeEvent.disconnectedAt, new Date(now).toISOString())}`
+                : 'Disconnected'}
+          </p>
+          <p className="mt-1 text-sm text-stone-500">
+            {events.length} {events.length === 1 ? 'interruption' : 'interruptions'}, checked every 3 seconds
+          </p>
         </section>
 
-        <div className="mt-6 grid grid-cols-1 items-start gap-5 lg:grid-cols-[1.08fr_0.92fr]">
-        <section className="overflow-hidden border border-neutral-300 bg-white shadow-[0_16px_40px_-34px_rgba(0,0,0,0.35)]">
-        <div className="flex items-center justify-between gap-3 px-5 py-5 sm:px-6">
-          <div>
-            <span className="text-[9px] font-bold tracking-[0.16em] text-neutral-500">CONNECTION LOG</span>
-            <h2 className="mt-1 mb-0 text-[19px] font-semibold tracking-[-0.03em]">Connection history</h2>
-            <p className="mt-1 mb-0 text-[12px] text-neutral-600">Only confirmed interruptions appear here.</p>
-          </div>
-          <div className="flex shrink-0 items-center gap-2">
-            <span className="bg-neutral-100 px-2.5 py-1.5 text-[10px] font-semibold text-neutral-700">{historyEntries.length} {historyEntries.length === 1 ? 'event' : 'events'}</span>
+        <section className="mt-16">
+          <div className="flex items-baseline justify-between border-b border-stone-900/15 pb-3">
+            <h2 className="text-base font-semibold">History</h2>
             {events.length > 0 && (
-              <button type="button" className="border border-neutral-400 bg-white px-2.5 py-1.5 text-[10px] font-semibold text-neutral-800 transition-colors hover:bg-neutral-100" onClick={clearHistory}>Clear</button>
+              <button
+                type="button"
+                onClick={clearHistory}
+                className={`rounded text-sm text-stone-500 underline-offset-4 hover:text-stone-900 hover:underline ${focusRing}`}
+              >
+                Clear
+              </button>
             )}
           </div>
-        </div>
-
-        {events.length === 0 ? (
-          <div className="mx-5 mb-5 flex min-h-[220px] flex-col items-center justify-center border border-dashed border-neutral-400 bg-neutral-50 px-5 text-center sm:mx-6 sm:mb-6">
-            <span className="grid size-11 place-items-center bg-neutral-200 text-black" aria-hidden="true">
-              <svg className="size-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round"><path d="M4 12h4l2.2-6 3.6 12 2.2-6H20" /></svg>
-            </span>
-            <strong className="mt-3 text-[13px] font-semibold text-black">All quiet so far</strong>
-            <p className="mt-1 mb-0 max-w-[230px] text-[11px] leading-5 text-neutral-600">If your connection drops for more than 3 seconds, the event will show here.</p>
-          </div>
-        ) : (
-          <div className="max-h-[390px] overflow-auto border-t border-neutral-200">
-            <table className="w-full border-collapse text-left">
-              <thead className="sticky top-0 bg-neutral-100 text-[9px] font-bold tracking-[0.12em] text-neutral-600">
+          {events.length === 0 ? (
+            <p className="mt-4 text-sm text-stone-500">
+              No interruptions. Drops longer than 3 seconds will appear here.
+            </p>
+          ) : (
+            <table className="mt-1 w-full text-left text-sm">
+              <thead className="sr-only">
                 <tr>
-                  <th className="px-4 py-3 sm:px-6" scope="col">EVENT</th>
-                  <th className="px-4 py-3" scope="col">TIME</th>
-                  <th className="px-4 py-3 text-right sm:px-6" scope="col">DURATION</th>
+                  <th scope="col">Event</th>
+                  <th scope="col">Time</th>
+                  <th scope="col">Duration</th>
                 </tr>
               </thead>
-              <tbody>
+              <tbody className="divide-y divide-stone-900/10">
                 {historyEntries.map((entry) => (
-                  <tr className="border-t border-neutral-200 text-[11px] sm:text-[12px]" key={entry.id}>
-                    <td className="px-4 py-3.5 sm:px-6">
-                      <span className="flex items-center gap-2">
-                        <span className={`grid size-5 shrink-0 place-items-center text-[9px] font-bold ${entry.kind === 'restored' ? 'bg-neutral-200 text-black' : 'bg-black text-white'}`} aria-hidden="true">
-                          {entry.kind === 'restored' ? '✓' : '!'}
-                        </span>
-                        <span className="whitespace-nowrap font-medium text-black">{entry.kind === 'restored' ? 'Restored' : 'Connection lost'}</span>
+                  <tr key={entry.id}>
+                    <td className="py-3 pr-4">
+                      <span className="inline-flex items-center gap-2">
+                        <span
+                          aria-hidden="true"
+                          className={`size-1.5 rounded-full ${entry.kind === 'restored' ? 'bg-emerald-600' : 'bg-red-600'}`}
+                        />
+                        {entry.kind === 'restored' ? 'Restored' : 'Connection lost'}
                       </span>
                     </td>
-                    <td className="whitespace-nowrap px-4 py-3.5 text-neutral-600"><time dateTime={entry.timestamp}>{formatTime(entry.timestamp)}</time></td>
-                    <td className="whitespace-nowrap px-4 py-3.5 text-right font-medium text-neutral-800 sm:px-6">{entry.duration ?? '—'}</td>
+                    <td className="py-3 pr-4 text-stone-500">
+                      <time dateTime={entry.timestamp}>{formatTime(entry.timestamp)}</time>
+                    </td>
+                    <td className="py-3 text-right tabular-nums text-stone-500">{entry.duration ?? '—'}</td>
                   </tr>
                 ))}
               </tbody>
             </table>
-          </div>
-        )}
+          )}
         </section>
 
-        <section className="overflow-hidden border border-neutral-300 bg-white shadow-[0_16px_40px_-34px_rgba(0,0,0,0.35)]" aria-live="polite">
-          <div className="flex items-center justify-between gap-4 px-5 py-5 sm:px-6">
-            <div>
-              <span className="text-[9px] font-bold tracking-[0.16em] text-neutral-500">NETWORK TOOLS</span>
-              <h2 className="mt-1 mb-0 text-[19px] font-semibold tracking-[-0.03em]">Speed test</h2>
-              <p className="mt-1 mb-0 text-[12px] text-neutral-600">Up to 32 sec · max 100 MB down / 50 MB up</p>
-            </div>
+        <section className="mt-16" aria-live="polite">
+          <div className="flex items-baseline justify-between border-b border-stone-900/15 pb-3">
+            <h2 className="text-base font-semibold">Speed test</h2>
             <button
               type="button"
-              className={`shrink-0 border border-black px-4 py-3 text-[12px] font-bold transition-colors ${speedTestResult.state === 'running' ? 'bg-white text-black hover:bg-neutral-200' : 'bg-black text-white hover:bg-neutral-800'}`}
-              onClick={speedTestResult.state === 'running' ? stopSpeedTest : runSpeedTest}
+              onClick={isRunning ? stopSpeedTest : runSpeedTest}
+              className={`rounded-full px-4 py-1.5 text-sm font-medium transition-colors ${focusRing} ${
+                isRunning
+                  ? 'border border-stone-900/30 text-stone-900 hover:bg-stone-900/5'
+                  : 'bg-stone-900 text-white hover:bg-stone-700'
+              }`}
             >
-              {speedTestResult.state === 'running'
-                ? 'Stop test'
-                : 'Run speed test'}
+              {isRunning ? 'Stop' : speedTestResult.state === 'success' ? 'Run again' : 'Run test'}
             </button>
           </div>
-          <div className="border-t border-neutral-200 px-5 py-5 sm:px-6">
-          {speedTestResult.state === 'success' && (
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
-              <div className="border border-neutral-300 bg-neutral-50 p-4 text-black">
-                <span className="block text-[9px] font-bold tracking-[0.14em] text-neutral-600">DOWNLOAD</span>
-                <strong className="mt-2 block text-[27px] leading-none font-semibold tracking-[-0.05em] text-black">{speedTestResult.downloadMbps}<small className="ml-1.5 text-[11px] font-medium tracking-normal text-neutral-600">Mbps</small></strong>
-                <div className="mt-3"><LiveWaveform samples={speedTestResult.downloadSamples} durationMs={speedTestResult.downloadSamples[speedTestResult.downloadSamples.length - 1]?.elapsedMs ?? 1} /></div>
-              </div>
-              <div className="border border-neutral-300 bg-neutral-50 p-4 text-black">
-                <span className="block text-[9px] font-bold tracking-[0.14em] text-neutral-600">UPLOAD</span>
-                <strong className="mt-2 block text-[27px] leading-none font-semibold tracking-[-0.05em] text-black">{speedTestResult.uploadMbps}<small className="ml-1.5 text-[11px] font-medium tracking-normal text-neutral-600">Mbps</small></strong>
-                <div className="mt-3"><LiveWaveform samples={speedTestResult.uploadSamples} durationMs={speedTestResult.uploadSamples[speedTestResult.uploadSamples.length - 1]?.elapsedMs ?? 1} /></div>
-              </div>
-              <div className="border border-neutral-300 bg-neutral-100 p-4">
-                <span className="block text-[9px] font-bold tracking-[0.14em] text-neutral-600">IDLE LATENCY</span>
-                <strong className="mt-2 block text-[27px] leading-none font-semibold tracking-[-0.05em] text-black">
-                  {speedTestResult.idleLatencyMs === null ? '—' : `${Math.round(speedTestResult.idleLatencyMs)} ms`}
-                </strong>
-                <p className="mt-2 mb-0 text-[10px] text-neutral-600">Before download and upload</p>
-              </div>
-              <div className="border border-neutral-300 bg-neutral-100 p-4">
-                <span className="block text-[9px] font-bold tracking-[0.14em] text-neutral-600">LOADED LATENCY</span>
-                <strong className="mt-2 block text-[27px] leading-none font-semibold tracking-[-0.05em] text-black">
-                  {speedTestResult.loadedLatencyMs === null ? '—' : `${Math.round(speedTestResult.loadedLatencyMs)} ms`}
-                </strong>
-                <p className="mt-2 mb-0 text-[10px] text-neutral-600">While download and upload are active</p>
-              </div>
-            </div>
-          )}
-          {speedTestResult.state === 'running' && (
-            <div>
-              <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-                <div className="border border-neutral-300 bg-neutral-50 p-3.5">
-                  <span className="block text-[9px] font-bold tracking-[0.12em] text-neutral-600">DOWNLOAD</span>
-                  <strong className="mt-2 block text-[17px] font-semibold text-black">{speedTestResult.downloadMbps === null ? '—' : `${speedTestResult.downloadMbps.toFixed(1)} Mbps`}</strong>
-                </div>
-                <div className="border border-neutral-300 bg-neutral-50 p-3.5">
-                  <span className="block text-[9px] font-bold tracking-[0.12em] text-neutral-600">UPLOAD</span>
-                  <strong className="mt-2 block text-[17px] font-semibold text-black">{speedTestResult.uploadMbps === null ? '—' : `${speedTestResult.uploadMbps.toFixed(1)} Mbps`}</strong>
-                </div>
-                <div className="border border-neutral-300 bg-neutral-100 p-3.5">
-                  <span className="block text-[9px] font-bold tracking-[0.12em] text-neutral-600">IDLE LATENCY</span>
-                  <strong className="mt-2 block text-[17px] font-semibold text-black">
-                    {speedTestResult.idleLatencyMs === null ? 'Measuring...' : `${Math.round(speedTestResult.idleLatencyMs)} ms`}
-                  </strong>
-                </div>
-                <div className="border border-neutral-300 bg-neutral-100 p-3.5">
-                  <span className="block text-[9px] font-bold tracking-[0.12em] text-neutral-600">LOADED LATENCY</span>
-                  <strong className="mt-2 block text-[17px] font-semibold text-black">{speedTestResult.loadedLatencyMs === null ? '—' : `${Math.round(speedTestResult.loadedLatencyMs)} ms`}</strong>
-                </div>
-              </div>
-              <div className="mt-4 text-black">
-                {speedTestResult.phase !== 'idle' && (
-                  <LiveWaveform
-                    samples={speedTestResult.phase === 'download'
-                      ? speedTestResult.downloadSamples
-                      : speedTestResult.uploadSamples}
-                    durationMs={SPEED_PHASE_TIMEOUT_MS}
-                  />
-                )}
-              </div>
-              <p className="mt-2 mb-0 text-[10px] font-medium text-neutral-600">
-                {speedTestResult.phase === 'idle'
-                  ? 'Measuring idle latency before network load…'
-                  : `Measuring ${speedTestResult.phase} performance and latency under load…`}
-              </p>
-            </div>
-          )}
-          {speedTestResult.state === 'failed' && (
-            <div className="border border-neutral-500 bg-neutral-100 px-4 py-3 text-[12px] font-medium text-black">
-              The speed test couldn’t finish. Check your connection and try again.
-            </div>
-          )}
-          {speedTestResult.state === 'idle' && (
-            <div className="flex min-h-[145px] flex-col items-center justify-center border border-dashed border-neutral-400 bg-neutral-50 px-4 text-center">
-              <span className="grid size-10 place-items-center bg-neutral-200 text-black" aria-hidden="true">
-                <svg className="size-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round"><path d="M3 12h3l3-8 5 16 3-8h4" /></svg>
-              </span>
-              <p className="mt-3 mb-0 text-[13px] font-semibold text-black">Ready when you are</p>
-              <p className="mt-1 mb-0 text-[11px] text-neutral-600">Measure download, upload, idle latency, and loaded latency.</p>
-            </div>
-          )}
-          </div>
-        </section>
-        </div>
 
-        <aside className="mt-5 flex items-start gap-3 border border-neutral-300 bg-neutral-100 px-4 py-4 text-[11px] leading-5 text-neutral-700 sm:px-5">
-          <span className="mt-0.5 grid size-5 shrink-0 place-items-center bg-black text-[10px] font-bold text-white" aria-hidden="true">i</span>
-          <p className="m-0"><strong className="font-semibold text-black">About this monitor</strong> — It checks internet access every 3 seconds and records interruptions lasting longer than 3 seconds. Browsers don’t expose adapter-specific status, and background tabs may be throttled. Your history stays on this device.</p>
-        </aside>
-      </section>
-      <footer className="mx-auto flex max-w-[1240px] items-center justify-between border-t border-neutral-300 px-5 py-5 text-[9px] font-bold tracking-[0.12em] text-neutral-600 sm:px-8">
-        <span>LINKWATCH</span>
-        <span className="font-normal normal-case tracking-normal">Monitoring runs in this browser tab</span>
-      </footer>
+          {speed ? (
+            <div className="mt-6">
+              <dl className="grid grid-cols-2 gap-x-6 gap-y-8 sm:grid-cols-4">
+                <Stat label="Download" value={rate(speed.downloadMbps)} unit="Mbps">
+                  <LiveWaveform
+                    samples={speed.downloadSamples}
+                    durationMs={
+                      isRunning
+                        ? SPEED_PHASE_TIMEOUT_MS
+                        : speed.downloadSamples[speed.downloadSamples.length - 1]?.elapsedMs ?? 1
+                    }
+                  />
+                </Stat>
+                <Stat label="Upload" value={rate(speed.uploadMbps)} unit="Mbps">
+                  <LiveWaveform
+                    samples={speed.uploadSamples}
+                    durationMs={
+                      isRunning
+                        ? SPEED_PHASE_TIMEOUT_MS
+                        : speed.uploadSamples[speed.uploadSamples.length - 1]?.elapsedMs ?? 1
+                    }
+                  />
+                </Stat>
+                <Stat label="Idle latency" value={latency(speed.idleLatencyMs)} unit="ms" />
+                <Stat label="Loaded latency" value={latency(speed.loadedLatencyMs)} unit="ms" />
+              </dl>
+              {speedTestResult.state === 'running' && (
+                <div className="mt-6 flex items-center gap-3 text-sm text-stone-500">
+                  <Speedometer
+                    value={
+                      speedTestResult.phase === 'download'
+                        ? speedTestResult.downloadMbps
+                        : speedTestResult.phase === 'upload'
+                          ? speedTestResult.uploadMbps
+                          : null
+                    }
+                  />
+                  <p>
+                    {speedTestResult.phase === 'idle'
+                      ? 'Measuring idle latency…'
+                      : `Measuring ${speedTestResult.phase} and latency under load…`}
+                  </p>
+                </div>
+              )}
+            </div>
+          ) : speedTestResult.state === 'failed' ? (
+            <p className="mt-4 text-sm text-red-700">
+              The test couldn’t finish. Check your connection and run it again.
+            </p>
+          ) : (
+            <p className="mt-4 text-sm text-stone-500">
+              Measures download, upload and latency. Takes up to 32 seconds and uses up to 150 MB.
+            </p>
+          )}
+        </section>
+
+        <footer className="mt-20 text-xs leading-relaxed text-stone-500">
+          <p>
+            Runs only while this tab is open, and background tabs may be throttled. Browsers don’t
+            report which adapter is in use. History stays on this device.
+          </p>
+        </footer>
+      </div>
     </main>
   )
 }
